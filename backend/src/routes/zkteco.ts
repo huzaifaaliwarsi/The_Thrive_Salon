@@ -73,18 +73,23 @@ router.post('/iclock/cdata', async (req, res) => {
     // If table is ATTLOG (Attendance Log), parse tab-separated punches
     // Format: PIN \t Time (YYYY-MM-DD HH:MM:SS) \t Status \t VerifyType
     if (table === 'ATTLOG' && rawBody) {
-      const lines = rawBody.split('\n');
-      for (const line of lines) {
+      const parsedPunches: { pin: string; punchTime: Date }[] = [];
+      for (const line of rawBody.split('\n')) {
         const parts = line.trim().split('\t');
         if (parts.length >= 2) {
           const pin = parts[0].trim();
           const punchTimeStr = parts[1].trim();
           const punchTime = new Date(punchTimeStr);
-
           if (pin && !isNaN(punchTime.getTime())) {
-            await processSinglePunch(salon.id, pin, punchTime, SN as string);
+            parsedPunches.push({ pin, punchTime });
+
+
           }
         }
+      }
+      parsedPunches.sort((a, b) => a.punchTime.getTime() - b.punchTime.getTime());
+      for (const item of parsedPunches) {
+        await processSinglePunch(salon.id, item.pin, item.punchTime, SN as string);
       }
     }
 
@@ -93,6 +98,35 @@ router.post('/iclock/cdata', async (req, res) => {
     console.error('[ZKTeco ADMS Error]:', error);
     return res.status(200).send('OK\n');
   }
+});
+
+// ADMS Device Command Polling (Prevents device error when looking for server commands)
+router.get('/iclock/getrequest', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain');
+  res.send('OK');
+});
+
+router.post('/iclock/devicecmd', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain');
+  res.send('OK');
+});
+
+// ADMS Push v3.x registration / heartbeat compatibility
+router.post('/iclock/registry', (req, res) => {
+  console.log(`[ZKTeco ADMS] Registry from SN: ${req.query.SN}`, req.body);
+  res.setHeader('Content-Type', 'text/plain');
+  res.send('RegistryCode=thrive123');
+});
+
+router.all('/iclock/push', (req, res) => {
+  console.log(`[ZKTeco ADMS] Push ping from SN: ${req.query.SN}`);
+  res.setHeader('Content-Type', 'text/plain');
+  res.send('OK');
+});
+
+router.get('/iclock/ping', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain');
+  res.send('OK');
 });
 
 // =========================================================================
@@ -203,11 +237,52 @@ async function processSinglePunch(salonId: string, biometricPin: string, punchTi
     });
     console.log(`[ZKTeco] Check-In recorded for ${staffRecord.name} (PIN: ${biometricPin}) at ${punchTimeStr(punchTime)} -> Status: ${status}`);
   } else {
-    // Repeat Punch on same day
+    // Repeat Punch on same day — keep earliest punch as checkIn and latest punch as checkOut
     const checkInTime = existingAttendance.checkIn ? new Date(existingAttendance.checkIn) : null;
-    
-    // Ignore duplicate punches within 3 minutes of check-in
-    if (checkInTime && Math.abs(punchTime.getTime() - checkInTime.getTime()) < 3 * 60 * 1000) {
+    const checkOutTime = existingAttendance.checkOut ? new Date(existingAttendance.checkOut) : null;
+
+    if (!checkInTime) {
+      const status = localTimeStr > lateTimeLimit ? 'LATE' : 'PRESENT';
+      await db.update(attendance)
+        .set({ checkIn: punchTime, status, source: 'ZKTECO', deviceSn: deviceSn || existingAttendance.deviceSn })
+        .where(eq(attendance.id, existingAttendance.id));
+      return;
+    }
+
+    // Ignore accidental duplicate double-tap punches within 30 seconds of checkIn
+    if (Math.abs(punchTime.getTime() - checkInTime.getTime()) < 30 * 1000) {
+      console.log(`[ZKTeco] Ignored duplicate punch within 30s of Check-In for ${staffRecord.name} (PIN: ${biometricPin})`);
+      return;
+    }
+
+    if (punchTime.getTime() < checkInTime.getTime()) {
+      // Earlier punch arrived out of order: promote it to checkIn and keep later time as checkOut
+      const newCheckOut = (!checkOutTime || checkInTime.getTime() > checkOutTime.getTime()) ? checkInTime : checkOutTime;
+      const newStatus = localTimeStr > lateTimeLimit ? 'LATE' : 'PRESENT';
+      const checkOutLocalStr = new Intl.DateTimeFormat('en-GB', {
+        timeZone: timezone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false
+      }).format(newCheckOut);
+      const isEarly = checkOutLocalStr < earlyExitLimit;
+
+      await db.update(attendance)
+        .set({
+          checkIn: punchTime,
+          checkOut: newCheckOut,
+          status: newStatus,
+          earlyExit: isEarly,
+          source: 'ZKTECO',
+          deviceSn: deviceSn || existingAttendance.deviceSn
+        })
+        .where(eq(attendance.id, existingAttendance.id));
+      console.log(`[ZKTeco] Earlier Check-In corrected for ${staffRecord.name} (PIN: ${biometricPin}) at ${punchTimeStr(punchTime)}`);
+      return;
+    }
+
+    // Newer punch: only update checkOut if it is later than existing checkOut (and >= 3 min from checkOut)
+    if (checkOutTime && punchTime.getTime() <= checkOutTime.getTime()) {
       return;
     }
 

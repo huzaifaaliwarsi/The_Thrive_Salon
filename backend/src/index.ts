@@ -1,4 +1,9 @@
 import './config';
+import fs from 'fs';
+import path from 'path';
+import net from 'net';
+import http from 'http';
+import https from 'https';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -27,6 +32,8 @@ export const app = express();
 app.use(helmet());
 app.use(cors({ origin: process.env.NODE_ENV === 'production' ? process.env.FRONTEND_URL : /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/ }));
 app.use(express.json({ limit: '10mb' }));
+app.use('/iclock', express.text({ type: '*/*' }));
+app.use('/api/zkteco/iclock', express.text({ type: '*/*' }));
 app.use(express.text({ type: 'text/plain' }));
 // Safe auto-migration on startup to ensure all tables & columns exist
 const runMigration = async () => {
@@ -83,11 +90,65 @@ for (const [name, router] of Object.entries({
 })) {
   app.use(`/api/${name}`, router);
 }
-app.use((_req, res) => { res.status(404).json({ message: 'Endpoint not found' }); });
+// Direct ADMS route for standalone ZKTeco machines sending directly to /iclock
+app.use('/iclock', (req, res, next) => {
+  if (process.env.NODE_ENV !== 'production') {
+    console.log(`[ZKTeco HTTP] ${req.method} ${req.originalUrl} from ${req.ip}`);
+  }
+  req.url = '/iclock' + req.url;
+  zkteco(req, res, next);
+});
+app.use((req, res) => {
+  if (req.originalUrl.includes('iclock') || req.originalUrl.includes('zkteco')) {
+    console.warn(`[ZKTeco 404] ${req.method} ${req.originalUrl} from ${req.ip}`);
+  }
+  res.status(404).json({ message: 'Endpoint not found' });
+});
 app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(error.message);
   res.status(500).json({ message: 'Internal server error' });
 });
 const port = Number(process.env.PORT || 3000);
-app.listen(port, () => console.log(`API ready at port ${port}`));
+const localDir = path.resolve(__dirname, '../../.local');
+const keyPath = path.join(localDir, 'local-key.pem');
+const certPath = path.join(localDir, 'local-cert.pem');
+
+if (process.env.NODE_ENV !== 'production' && fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+  const httpServer = http.createServer(app);
+  const httpsServer = https.createServer(
+    { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+    app
+  );
+
+  httpsServer.on('tlsClientError', (err, tlsSocket) => {
+    console.warn(`[HTTPS tlsClientError] from ${(tlsSocket as any).remoteAddress}: ${err.message}`);
+  });
+  httpServer.on('clientError', (err, socket) => {
+    const rawHex = (err as any).rawPacket ? Buffer.from((err as any).rawPacket).subarray(0, 32).toString('hex') : '';
+    console.warn(`[HTTP clientError] from ${(socket as any).remoteAddress}: ${err.message} | hex=${rawHex}`);
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+  });
+
+  const tcpServer = net.createServer((socket) => {
+    const addr = socket.remoteAddress || '';
+    if (addr !== '127.0.0.1' && addr !== '::1' && addr !== '::ffff:127.0.0.1') {
+      console.log(`[LAN TCP Connect] from ${addr}:${socket.remotePort}`);
+    }
+    socket.once('data', (chunk) => {
+      socket.pause();
+      if (chunk[0] === 0x16) {
+        httpsServer.emit('connection', socket);
+      } else {
+        httpServer.emit('connection', socket);
+      }
+      socket.unshift(chunk);
+      socket.resume();
+    });
+    socket.on('error', () => {});
+  });
+
+  tcpServer.listen(port, '0.0.0.0', () => console.log(`API ready at port ${port} (HTTP + HTTPS)`));
+} else {
+  app.listen(port, '0.0.0.0', () => console.log(`API ready at port ${port}`));
+}
 export default app;

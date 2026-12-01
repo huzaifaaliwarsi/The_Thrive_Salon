@@ -158,7 +158,8 @@
             const val = select.value;
             const payload = val === 'lifetime' ? { isLifetime: true } : { days: parseInt(val, 10) };
 
-            const res = await fetch(`https://api.thrive.isywarecloud.com/api/salons/${branchId}/subscription`, {
+            const apiBase = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') ? 'http://127.0.0.1:3001' : 'https://api.thrive.isywarecloud.com';
+            const res = await fetch(`${apiBase}/api/salons/${branchId}/subscription`, {
               method: 'PATCH',
               headers: {
                 'Content-Type': 'application/json',

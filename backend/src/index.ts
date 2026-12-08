@@ -149,6 +149,6 @@ if (process.env.NODE_ENV !== 'production' && fs.existsSync(keyPath) && fs.exists
 
   tcpServer.listen(port, '0.0.0.0', () => console.log(`API ready at port ${port} (HTTP + HTTPS)`));
 } else {
-  app.listen(port, '0.0.0.0', () => console.log(`API ready at port ${port}`));
+  app.listen(port, () => console.log(`API ready at port ${port}`));
 }
 export default app;

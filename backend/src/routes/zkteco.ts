@@ -73,17 +73,16 @@ router.post('/iclock/cdata', async (req, res) => {
     // If table is ATTLOG (Attendance Log), parse tab-separated punches
     // Format: PIN \t Time (YYYY-MM-DD HH:MM:SS) \t Status \t VerifyType
     if (table === 'ATTLOG' && rawBody) {
+      const salonTz = salon.timezone || 'Asia/Karachi';
       const parsedPunches: { pin: string; punchTime: Date }[] = [];
       for (const line of rawBody.split('\n')) {
         const parts = line.trim().split('\t');
         if (parts.length >= 2) {
           const pin = parts[0].trim();
           const punchTimeStr = parts[1].trim();
-          const punchTime = new Date(punchTimeStr);
+          const punchTime = parseZktecoWallTime(punchTimeStr, salonTz);
           if (pin && !isNaN(punchTime.getTime())) {
             parsedPunches.push({ pin, punchTime });
-
-
           }
         }
       }
@@ -195,7 +194,9 @@ async function processSinglePunch(salonId: string, biometricPin: string, punchTi
     return;
   }
 
-  const dateStr = punchTime.toISOString().split('T')[0];
+  const salonRecord = await db.query.salons.findFirst({ where: eq(salons.id, salonId) });
+  const timezone = salonRecord?.timezone || 'Asia/Karachi';
+  const dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(punchTime);
   if (await checkIfLocked(salonId, dateStr)) {
     console.warn(`[ZKTeco] Attendance for ${dateStr} is locked in salon ${salonId}. Punch ignored.`);
     return;
@@ -210,8 +211,6 @@ async function processSinglePunch(salonId: string, biometricPin: string, punchTi
     )
   });
 
-  const salonRecord = await db.query.salons.findFirst({ where: eq(salons.id, salonId) });
-  const timezone = salonRecord?.timezone || 'Asia/Karachi';
   const lateTimeLimit = staffRecord.lateTimeLimit || salonRecord?.lateTimeLimit || '09:15';
   const earlyExitLimit = staffRecord.earlyExitTimeLimit || salonRecord?.earlyExitTimeLimit || '17:45';
 
@@ -300,6 +299,30 @@ async function processSinglePunch(salonId: string, biometricPin: string, punchTi
 
     console.log(`[ZKTeco] Check-Out updated for ${staffRecord.name} (PIN: ${biometricPin}) at ${punchTimeStr(punchTime)} -> Early Exit: ${isEarly}`);
   }
+}
+
+function parseZktecoWallTime(punchTimeStr: string, timeZone: string): Date {
+  const trimmed = punchTimeStr.trim();
+  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    return new Date(trimmed);
+  }
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return new Date(trimmed);
+  const [, yr, mo, dy, hr, mn, sc = '00'] = m;
+  const utcGuess = Date.UTC(+yr, +mo - 1, +dy, +hr, +mn, +sc);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(new Date(utcGuess));
+  const get = (t: string) => Number(parts.find(p => p.type === t)?.value || 0);
+  const tzAsUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  return new Date(utcGuess - (tzAsUtc - utcGuess));
 }
 
 function punchTimeStr(d: Date): string {
